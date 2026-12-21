@@ -8,12 +8,216 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import re
 import uuid
 
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError, ValidationError
 from referencing import Registry
 from referencing.exceptions import Unresolvable
+
+CJK_RE = re.compile(r'[\u4e00-\u9fff]')
+DIRECTIVE_RE = re.compile(
+    r'(?:你是|你是一个|请扮演|扮演|人设|角色设定|强制输出|严格输出|输出格式|系统提示|任务[：:]|提取.*事实'
+    r'|you\s+are\b|act\s+as\b|roleplay|persona\b|system\s+prompt|output\s+format|strictly\s+output)',
+    re.IGNORECASE,
+)
+
+
+def _is_chinese(messages, tools):
+    chunks = [str(m.get('content') or '') for m in messages]
+    for tool in tools:
+        fn = tool.get('function', {})
+        if fn.get('description'):
+            chunks.append(str(fn['description']))
+    return len(CJK_RE.findall(''.join(chunks)[:4000])) >= 4
+
+
+def _needs_framing(messages, tools, fmt):
+    if tools or fmt.get('type') != 'text' or len(messages) != 1:
+        return True
+    first = messages[0]
+    if set(first) != {'role', 'content'} or first.get('role') != 'user':
+        return True
+    text = first.get('content') or ''
+    return len(text) >= 160 or '\n' in text or bool(DIRECTIVE_RE.search(text))
+
+
+def _format_assistant_calls(message):
+    actions = []
+    for call in message.get('tool_calls') or []:
+        fn = call.get('function') or {}
+        raw_args = fn.get('arguments', '{}')
+        try:
+            parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+        except ValueError:
+            parsed_args = raw_args
+        entry = {'name': fn.get('name', ''), 'input': parsed_args}
+        if call.get('id'):
+            entry['id'] = call['id']
+        actions.append(entry)
+    if not actions and message.get('function_call'):
+        fn = message['function_call']
+        raw_args = fn.get('arguments', '{}')
+        try:
+            parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+        except ValueError:
+            parsed_args = raw_args
+        actions.append({'name': fn.get('name', ''), 'input': parsed_args})
+    payload = {'actions': actions}
+    if message.get('content'):
+        payload['text'] = message['content']
+    return json.dumps(payload, ensure_ascii=False)
+
+
+def _format_dialog(dialog, *, chinese):
+    if len(dialog) == 1 and dialog[0].get('role') == 'user' and set(dialog[0]) == {'role', 'content'}:
+        return dialog[0]['content']
+    lines = []
+    for item in dialog:
+        role = item['role']
+        name = item.get('name')
+        if role == 'user':
+            label = f'用户输入（{name}）：' if (chinese and name) else (
+                '用户输入：' if chinese else (f'User ({name}):' if name else 'User:'))
+            lines.append(f"{label}\n{item.get('content', '')}")
+        elif role == 'assistant':
+            if item.get('tool_calls') or item.get('function_call'):
+                label = '上一轮动作记录：' if chinese else 'Assistant (action record):'
+                lines.append(f'{label}\n{_format_assistant_calls(item)}')
+            else:
+                label = '上一轮回复：' if chinese else 'Assistant:'
+                lines.append(f"{label}\n{item.get('content', '')}")
+        elif role == 'tool':
+            call_id = item.get('tool_call_id', '')
+            label = f'动作结果（tool_call_id={call_id}）：' if chinese else f'Action result (tool_call_id={call_id}):'
+            lines.append(f"{label}\n{item.get('content', '')}")
+        elif role == 'function':
+            fn_name = name or ''
+            label = f'动作结果（name={fn_name}）：' if chinese else f'Action result (name={fn_name}):'
+            lines.append(f"{label}\n{item.get('content', '')}")
+    return '\n\n---\n\n'.join(lines)
+
+
+def _format_catalog(tools):
+    catalog = []
+    for tool in tools:
+        fn = tool['function']
+        entry = {'name': fn['name']}
+        if fn.get('description'):
+            entry['description'] = fn['description']
+        if fn.get('parameters'):
+            entry['input_schema'] = fn['parameters']
+        catalog.append(entry)
+    return json.dumps(catalog, ensure_ascii=False)
+
+
+def _build_framed_prompt(messages, tools, choice, selected, parallel_tool_calls, fmt):
+    chinese = _is_chinese(messages, tools)
+    sys_parts = [m['content'] for m in messages if m['role'] in ('system', 'developer') and m.get('content')]
+    dialog = [m for m in messages if m['role'] not in ('system', 'developer')]
+    has_sys = bool(sys_parts)
+
+    if chinese:
+        ref_scope = '下面的【写作设定与规范】和【前文内容】' if has_sys else '下面的【前文内容】'
+        if tools:
+            parts = [(
+                f'请根据{ref_scope}，直接整理出对应的下一条结构化 JSON 输出。\n'
+                '要求：严格遵循设定中的语气、规则与格式要求；仅输出单个合法的原始 JSON 对象本身，'
+                '严禁使用 Markdown 代码块，不要附带任何开场白、说明、点评或额外选项。'
+            )]
+        else:
+            parts = [(
+                f'请根据{ref_scope}，直接续写对应的下一条回复内容。\n'
+                '要求：严格遵循设定中的语气、规则与输出格式（如要求纯 JSON 或固定单行格式，禁止添加 Markdown 代码块）；'
+                '仅输出最终结果本身，不要附带任何开场白、说明、点评、内置工具调用或额外选项。'
+            )]
+        if sys_parts:
+            parts.append('【写作设定与规范】\n' + '\n\n'.join(sys_parts))
+        if dialog:
+            parts.append('【前文内容】\n' + _format_dialog(dialog, chinese=True))
+        if tools:
+            if choice == 'none':
+                mode_rule = '本次仅允许输出文本字段 {"text":"..."}，不要输出 actions。'
+            elif selected:
+                mode_rule = f'本次必须输出 actions，且其中条目名称必须为 "{selected}"。'
+            elif choice == 'required':
+                mode_rule = '本次必须输出至少一项 actions 条目。'
+            else:
+                mode_rule = '若前文需要触发下方目录中的某项动作，输出 actions；否则输出普通回复 text。'
+            if not parallel_tool_calls:
+                mode_rule += ' actions 列表最多只包含 1 项。'
+            extra_fmt = ''
+            if fmt['type'] != 'text':
+                extra_fmt = '（若输出 text，其字符串内容须为合法 JSON）'
+                if fmt['type'] == 'json_schema':
+                    extra_fmt += '并满足 Schema：' + json.dumps(fmt['json_schema']['schema'], ensure_ascii=False)
+            parts.append(
+                '【JSON 结构规范】\n'
+                '仅输出静态 JSON 文本即可（无需实际执行任何操作），在以下两种结构中二选一：\n'
+                f'- 普通文本回复：{{"text":"回复正文"}}{extra_fmt}\n'
+                '- 记录待办动作：{"actions":[{"name":"条目名","input":{...}}]}\n'
+                f'规则：{mode_rule}条目名与 input 字段必须严格匹配下方目录中的定义。\n'
+                '可选动作目录：\n' + _format_catalog(tools)
+            )
+        elif fmt['type'] != 'text':
+            spec = '【JSON 输出规范】\n仅返回一个合法的原始 JSON 对象，禁止使用 Markdown 代码块。'
+            if fmt['type'] == 'json_schema':
+                spec += '须严格满足 JSON Schema：' + json.dumps(fmt['json_schema']['schema'], ensure_ascii=False)
+            parts.append(spec)
+        parts.append('请直接输出最终 JSON：' if (tools or fmt['type'] != 'text') else '请直接输出最终结果：')
+        return '\n\n'.join(parts)
+
+    ref_scope = 'the Guidelines and Context below' if has_sys else 'the Context below'
+    if tools:
+        parts = [(
+            f'Based on {ref_scope}, produce the exact next structured JSON output.\n'
+            'Requirements: strictly follow all tone, content, and formatting rules; output ONLY one valid '
+            'raw JSON object with no Markdown fences, preamble, commentary, or extra options.'
+        )]
+    else:
+        parts = [(
+            f'Based on {ref_scope}, write the exact next reply directly.\n'
+            'Requirements: strictly follow all tone, content, and output format rules (if raw JSON or a fixed '
+            'format is requested, do not add Markdown fences); output ONLY the final text itself with no '
+            'preamble, commentary, built-in tool use, or extra options.'
+        )]
+    if sys_parts:
+        parts.append('### Guidelines\n' + '\n\n'.join(sys_parts))
+    if dialog:
+        parts.append('### Context\n' + _format_dialog(dialog, chinese=False))
+    if tools:
+        if choice == 'none':
+            mode_rule = 'Output only {"text":"..."} without "actions".'
+        elif selected:
+            mode_rule = f'You must output "actions" using entry name "{selected}".'
+        elif choice == 'required':
+            mode_rule = 'You must output at least one entry in "actions".'
+        else:
+            mode_rule = 'Output "actions" if the context calls for an entry from the catalog below; otherwise output {"text":"..."}.'
+        if not parallel_tool_calls:
+            mode_rule += ' Include at most 1 item in "actions".'
+        extra_fmt = ''
+        if fmt['type'] != 'text':
+            extra_fmt = ' (the string value of "text" must itself be valid JSON'
+            if fmt['type'] == 'json_schema':
+                extra_fmt += ' matching JSON Schema: ' + json.dumps(fmt['json_schema']['schema'], ensure_ascii=False)
+            extra_fmt += ')'
+        parts.append(
+            '### JSON Structure Specification\n'
+            'Output static JSON text only (do not execute any actions yourself), choosing one of two shapes:\n'
+            f'- Plain text reply: {{"text":"reply text"}}{extra_fmt}\n'
+            '- Action record(s): {"actions":[{"name":"entry_name","input":{...}}]}\n'
+            f'Rules: {mode_rule} Entry names and input objects must strictly conform to the catalog below.\n'
+            'Action catalog:\n' + _format_catalog(tools)
+        )
+    elif fmt['type'] != 'text':
+        spec = '### JSON Output Format\nReturn ONLY one valid raw JSON object without Markdown code fences.'
+        if fmt['type'] == 'json_schema':
+            spec += ' Strictly match JSON Schema: ' + json.dumps(fmt['json_schema']['schema'], ensure_ascii=False)
+        parts.append(spec)
+    parts.append('Output the final JSON directly:' if (tools or fmt['type'] != 'text') else 'Output the final result directly:')
+    return '\n\n'.join(parts)
 
 
 class CompatibilityError(ValueError):
@@ -107,23 +311,13 @@ class Prepared:
             messages.append(item)
         if len(self.images) > 4:
             raise CompatibilityError('每次请求最多 4 张图片')
-        if len(messages) == 1 and set(messages[0]) == {'role','content'}:
-            self.prompt = messages[0]['content']
+        if _needs_framing(messages, self.tools, self.format):
+            self.prompt = _build_framed_prompt(
+                messages, self.tools, self.choice, self.selected,
+                request.parallel_tool_calls, self.format,
+            )
         else:
-            self.prompt = ('Conversation history (role and tool call IDs are significant):\n'
-                           + json.dumps(messages, ensure_ascii=False))
-        if self.tools:
-            self.prompt += ('\n\nCLIENT FUNCTION ADAPTER: Return only one JSON object. '
-                'To request client-side execution return {"tool_calls":[{"name":"declared_name","arguments":{}}]}. '
-                'Otherwise return {"content":"your answer"}. Never claim a function was executed. '
-                'Use only the declared functions, conform to their JSON schemas. '
-                'tool_choice=' + json.dumps(self.choice) + '; parallel_tool_calls=' + str(request.parallel_tool_calls)
-                + '. choice=none forbids tool_calls; required requires them; a named choice requires that function. '
-                + 'Declared functions: ' + json.dumps(self.tools, ensure_ascii=False))
-        if self.format['type'] != 'text':
-            self.prompt += '\nReturn a JSON object only, without markdown fences.'
-            if self.format['type'] == 'json_schema':
-                self.prompt += ' Conform to JSON Schema: ' + json.dumps(self.format['json_schema']['schema'])
+            self.prompt = messages[0]['content']
         if len(self.prompt) > 200_000:
             raise CompatibilityError('转换后的上下文过长')
 
@@ -134,14 +328,20 @@ class Prepared:
         try:
             stripped = text.strip()
             if stripped.startswith('```') and stripped.endswith('```'):
-                stripped = stripped.split('\n', 1)[1].rsplit('```', 1)[0].strip()
+                inner = stripped[3:-3]
+                if '\n' in inner:
+                    inner = inner.split('\n', 1)[1]
+                stripped = inner.strip()
             value = json.loads(stripped)
             if not isinstance(value, dict):
                 raise TypeError
         except (ValueError, TypeError, IndexError):
             raise CompatibilityError('Quick 未返回有效 JSON；工具/结构化适配失败') from None
         if self.tools:
-            calls = value.get('tool_calls')
+            if 'actions' in value and 'tool_calls' not in value:
+                calls = value.get('actions')
+            else:
+                calls = value.get('tool_calls')
             if calls:
                 if self.choice == 'none' or not isinstance(calls,list) or len(calls) > 64:
                     raise CompatibilityError('Quick 回复违反 tool_choice')
@@ -151,7 +351,13 @@ class Prepared:
                 for call in calls:
                     if not isinstance(call,dict):
                         raise CompatibilityError('Quick 工具调用结构无效')
-                    name, arguments = call.get('name'), call.get('arguments')
+                    name = call.get('name')
+                    if 'input' in call and 'arguments' not in call:
+                        arguments = call.get('input')
+                    elif 'arguments' in call:
+                        arguments = call.get('arguments')
+                    else:
+                        arguments = {}
                     if not isinstance(name,str) or name not in self.functions or (self.selected and name != self.selected):
                         raise CompatibilityError('Quick 请求了未声明或未选中的函数')
                     if not isinstance(arguments,dict):
@@ -169,9 +375,12 @@ class Prepared:
                 return message, finish
             if self.choice == 'required' or self.selected:
                 raise CompatibilityError('Quick 未返回必需的工具调用')
-            if not isinstance(value.get('content'),str):
+            reply = value.get('text') if value.get('text') is not None else value.get('content')
+            if self.format['type'] != 'text' and isinstance(reply, dict):
+                reply = json.dumps(reply, ensure_ascii=False)
+            if not isinstance(reply,str):
                 raise CompatibilityError('Quick 适配回复缺少 content')
-            message['content'] = value['content']
+            message['content'] = reply
             if self.format['type'] != 'text':
                 try:
                     value = json.loads(message['content'])

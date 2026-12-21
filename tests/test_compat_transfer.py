@@ -107,13 +107,68 @@ def test_tool_schema_violations_and_tool_result_history(gateway):
     account = add(gateway,state='ready',behavior={'reply':'{"tool_calls":[{"name":"weather","arguments":{"city":5}}]}'})
     assert request(client,key,tools=TOOLS).status_code == 502
     assert app.state.store.logs()[0]['status']==502
-    app.state.store.patch_account(account['id'],{'state':'ready','cooldown_until':0})
+    # Format/schema mismatch must not quarantine a healthy account into cooldown.
+    assert app.state.store.account(account['id'])['state'] == 'ready'
     response = request(client,key,messages=[{'role':'user','content':'weather'},
         {'role':'assistant','content':None,'tool_calls':[{'id':'call_fixture','type':'function','function':{'name':'weather','arguments':'{}'}}]},
         {'role':'tool','tool_call_id':'call_fixture','content':'sunny'}])
     assert response.status_code == 200
     prompt = backend.connections[-1]['socket'].sent[-1]['payload']['text']
     assert 'call_fixture' in prompt and 'sunny' in prompt
+
+
+def test_prompt_framing_avoids_role_spoofing_and_supports_neutral_tools():
+    plain = Prepared(ChatRequest(messages=[{'role': 'user', 'content': '你好'}]))
+    assert plain.prompt == '你好'
+
+    classifier = Prepared(ChatRequest(messages=[{
+        'role': 'user',
+        'content': '你是一个文本分类助手。\n【强制输出格式】\n[LABEL: OK]',
+    }]))
+    assert '【前文内容】' in classifier.prompt and '文本分类助手' in classifier.prompt
+
+    zh_persona = Prepared(ChatRequest(
+        messages=[
+            {'role': 'system', 'content': '你是风格活泼的对话助手。'},
+            {'role': 'user', 'content': '帮我查上海天气'},
+        ],
+        tools=TOOLS,
+    ))
+    assert '【写作设定与规范】' in zh_persona.prompt
+    assert '【JSON 结构规范】' in zh_persona.prompt
+    assert '"role": "system"' not in zh_persona.prompt
+    assert 'CLIENT FUNCTION ADAPTER' not in zh_persona.prompt
+    assert '"type": "function"' not in zh_persona.prompt
+
+    msg_call, finish_call = zh_persona.result('{"actions":[{"name":"weather","input":{"city":"Shanghai"}}]}')
+    assert finish_call == 'tool_calls'
+    assert msg_call['tool_calls'][0]['function']['name'] == 'weather'
+    assert json.loads(msg_call['tool_calls'][0]['function']['arguments']) == {'city': 'Shanghai'}
+
+    msg_text, finish_text = zh_persona.result('{"text":"今天晴天呀~"}')
+    assert finish_text == 'stop' and msg_text == {'role': 'assistant', 'content': '今天晴天呀~'}
+
+    en_agent = Prepared(ChatRequest(
+        messages=[
+            {'role': 'system', 'content': 'You are a CLI coding assistant.'},
+            {'role': 'user', 'content': 'Check weather in Paris'},
+        ],
+        tools=TOOLS,
+        parallel_tool_calls=False,
+    ))
+    assert '### Guidelines' in en_agent.prompt
+    assert '### JSON Structure Specification' in en_agent.prompt
+    assert '"role": "system"' not in en_agent.prompt
+    with pytest.raises(CompatibilityError):
+        en_agent.result('{"actions":[{"name":"weather","input":{"city":"Paris"}},{"name":"weather","input":{"city":"Lyon"}}]}')
+
+    zero_arg_tool = [{'type': 'function', 'function': {
+        'name': 'ping', 'description': 'Health ping', 'parameters': {'type': 'object', 'properties': {}, 'required': []}}}]
+    ping_prep = Prepared(ChatRequest(messages=[{'role': 'user', 'content': 'ping'}], tools=zero_arg_tool))
+    ping_msg, ping_finish = ping_prep.result('{"actions":[{"name":"ping"}]}')
+    assert ping_finish == 'tool_calls' and ping_msg['tool_calls'][0]['function']['arguments'] == '{}'
+    with pytest.raises(CompatibilityError):
+        zh_persona.result('{"actions":[{"name":"weather"}]}')
 
 
 def test_json_schema_and_remote_reference_rejected():

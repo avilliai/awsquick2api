@@ -329,7 +329,7 @@ def create_app(data_dir: Path | None = None, transport=None, ws_connect=None):
         validated_result = []
 
         async def output():
-            status, error, chars, retry_after = 200, "", 0, 60
+            status, pool_status, error, chars, retry_after = 200, 200, "", 0, 60
             buffered = [first] if prepared.buffered else None
             try:
                 chars += len(first)
@@ -342,17 +342,19 @@ def create_app(data_dir: Path | None = None, transport=None, ws_connect=None):
                 if buffered is not None:
                     validated_result.append(prepared.result(''.join(buffered)))
             except CompatibilityError as exc:
-                status, error = 502, str(exc)
+                # Format/schema mismatch is not an account transport failure; do not quarantine the account.
+                status, pool_status, error = 502, 422, str(exc)
                 raise
             except UpstreamError as exc:
-                status, error, retry_after = exc.status, str(exc), exc.retry_after
+                status = pool_status = exc.status
+                error, retry_after = str(exc), exc.retry_after
                 raise
             except (asyncio.CancelledError, GeneratorExit):
-                status = 499
+                status = pool_status = 499
                 raise
             finally:
                 await iterator.aclose()
-                await app.state.pool.release(account["id"], status, retry_after, error)
+                await app.state.pool.release(account["id"], pool_status, retry_after, error)
                 app.state.store.log(request_id, account["id"], status,
                                     round((time.monotonic() - started) * 1000), chars, error, model=value.model)
 
