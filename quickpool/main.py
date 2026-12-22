@@ -17,7 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from . import __version__
 from .cli_api import register_cli_routes
-from .compat import CompatibilityError, Prepared
+from .compat import CompatibilityError, Prepared, UpstreamRefusalError
 from .models import (
     DEFAULT_MODEL,
     MODEL_IDS,
@@ -290,29 +290,131 @@ def create_app(data_dir: Path | None = None, transport=None, ws_connect=None):
             prepared = Prepared(value)
         except CompatibilityError as exc:
             return JSONResponse({'error':{'message':str(exc),'type':'invalid_request_error'}},400)
+
+        def chunk(delta, finish=None):
+            return {"id": request_id, "object": "chat.completion.chunk", "created": created,
+                    "model": value.model, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+
+        def sse_encode(event):
+            return "data: " + json.dumps(event, ensure_ascii=False) + "\n\n"
+
+        def complete_response(message, finish, *, adapter_header=False):
+            if value.stream:
+                async def buffered_sse():
+                    delta = {k: v for k, v in message.items() if k != "role"}
+                    if "tool_calls" in delta:
+                        delta["tool_calls"] = [dict(call, index=i) for i, call in enumerate(delta["tool_calls"])]
+                    for event in (chunk({"role": "assistant"}), chunk(delta), chunk({}, finish)):
+                        yield sse_encode(event)
+                    yield "data: [DONE]\n\n"
+                headers = {"X-Accel-Buffering": "no", "X-Request-ID": request_id}
+                if adapter_header:
+                    headers["X-QuickPool-Adapter"] = "buffered-json"
+                return StreamingResponse(buffered_sse(), media_type="text/event-stream", headers=headers)
+            return {"id": request_id, "object": "chat.completion", "created": created, "model": value.model,
+                    "choices": [{"index": 0, "message": message, "finish_reason": finish}]}
+
         messages = [{'role':'user','content':prepared.prompt}]
+        refusal_peek_chars = 240
+        max_refusal_retries = 1
         tried = set()
+        transport_attempts = 0
+        refusal_attempts = 0
         last_error = None
+        last_refusal = None
         account = None
         iterator = None
         first = ""
-        for _ in range(3):
+        while transport_attempts < 3:
             try:
                 account = await app.state.pool.acquire(tried)
             except PoolUnavailable:
                 break
-            tried.add(account["id"])
             iterator = app.state.upstream.stream(account, messages, agent_mode=value.mode,
                                                  thinking_effort=value.effort, images=prepared.images)
+            parts = []
             try:
+                if prepared.buffered or (prepared.guard_refusals and not value.stream):
+                    async for delta in iterator:
+                        parts.append(delta)
+                    full_text = "".join(parts)
+                    if prepared.buffered:
+                        message, finish = prepared.result(full_text)
+                    else:
+                        prepared.check_refusal(full_text)
+                        message, finish = {"role": "assistant", "content": full_text}, "stop"
+                    await iterator.aclose()
+                    await app.state.pool.release(account["id"], 200, 60, "")
+                    app.state.store.log(request_id, account["id"], 200,
+                                        round((time.monotonic() - started) * 1000), len(full_text), "",
+                                        model=value.model)
+                    return complete_response(message, finish, adapter_header=prepared.buffered)
+
+                if prepared.guard_refusals and value.stream:
+                    peek_chars = 0
+                    stream_done = False
+                    while peek_chars < refusal_peek_chars:
+                        delta = await anext(iterator, None)
+                        if delta is None:
+                            stream_done = True
+                            break
+                        parts.append(delta)
+                        peek_chars += len(delta)
+                        prepared.check_refusal("".join(parts))
+                    if not parts:
+                        raise UpstreamError(502, "Quick 原生流已结束，但没有文本回复")
+                    peek_text = "".join(parts)
+                    prepared.check_refusal(peek_text)
+                    if stream_done:
+                        await iterator.aclose()
+                        await app.state.pool.release(account["id"], 200, 60, "")
+                        app.state.store.log(request_id, account["id"], 200,
+                                            round((time.monotonic() - started) * 1000), len(peek_text), "",
+                                            model=value.model)
+                        return complete_response({"role": "assistant", "content": peek_text}, "stop")
+                    first = peek_text
+                    break
+
                 first = await anext(iterator)
                 break
+            except UpstreamRefusalError as exc:
+                last_refusal = exc
+                chars = sum(len(p) for p in parts)
+                await iterator.aclose()
+                await app.state.pool.release(account["id"], 422, 60, str(exc))
+                is_final = refusal_attempts >= max_refusal_retries
+                app.state.store.log(request_id if is_final else uuid.uuid4().hex, account["id"], 502,
+                                    round((time.monotonic() - started) * 1000), chars, str(exc),
+                                    model=value.model)
+                refusal_attempts += 1
+                if not is_final:
+                    account = None
+                    iterator = None
+                    continue
+                return JSONResponse({"error": {"message": str(exc), "type": "upstream_error",
+                                               "code": "upstream_refusal"}}, 502)
+            except CompatibilityError as exc:
+                chars = sum(len(p) for p in parts)
+                await iterator.aclose()
+                await app.state.pool.release(account["id"], 422, 60, str(exc))
+                app.state.store.log(request_id, account["id"], 502,
+                                    round((time.monotonic() - started) * 1000), chars, str(exc),
+                                    model=value.model)
+                return JSONResponse({"error": {"message": str(exc), "type": "upstream_error"}}, 502)
             except UpstreamError as exc:
                 last_error = exc
+                chars = sum(len(p) for p in parts)
                 await iterator.aclose()
                 await app.state.pool.release(account["id"], exc.status, exc.retry_after, str(exc))
-                app.state.store.log(uuid.uuid4().hex, account["id"], exc.status,
-                                    round((time.monotonic() - started) * 1000), 0, str(exc), model=value.model)
+                app.state.store.log(request_id if chars else uuid.uuid4().hex, account["id"], exc.status,
+                                    round((time.monotonic() - started) * 1000), chars, str(exc),
+                                    model=value.model)
+                if chars:
+                    return JSONResponse({"error": {"message": str(exc), "type": "upstream_error"}}, 502)
+                tried.add(account["id"])
+                transport_attempts += 1
+                account = None
+                iterator = None
                 if exc.status not in (401, 403, 429, 502, 503, 504) and exc.status < 500:
                     break
             except BaseException:
@@ -320,31 +422,23 @@ def create_app(data_dir: Path | None = None, transport=None, ws_connect=None):
                 await app.state.pool.release(account["id"], 499)
                 raise
         if not first or account is None or iterator is None:
+            if last_refusal and not last_error:
+                return JSONResponse({"error": {"message": str(last_refusal), "type": "upstream_error",
+                                               "code": "upstream_refusal"}}, 502)
             message = str(last_error) if last_error else "没有可用账号：请先添加并授权账号，或等待冷却结束"
             if last_error and last_error.status == 400:
                 return JSONResponse({'error':{'message':message,'type':'invalid_request_error'}},400)
             return JSONResponse({"error": {"message": message, "type": "upstream_unavailable",
                                            "code": "no_available_account"}}, 503, headers={"Retry-After": "10"})
 
-        validated_result = []
-
         async def output():
             status, pool_status, error, chars, retry_after = 200, 200, "", 0, 60
-            buffered = [first] if prepared.buffered else None
             try:
                 chars += len(first)
                 yield first
                 async for delta in iterator:
                     chars += len(delta)
-                    if buffered is not None:
-                        buffered.append(delta)
                     yield delta
-                if buffered is not None:
-                    validated_result.append(prepared.result(''.join(buffered)))
-            except CompatibilityError as exc:
-                # Format/schema mismatch is not an account transport failure; do not quarantine the account.
-                status, pool_status, error = 502, 422, str(exc)
-                raise
             except UpstreamError as exc:
                 status = pool_status = exc.status
                 error, retry_after = str(exc), exc.retry_after
@@ -358,47 +452,22 @@ def create_app(data_dir: Path | None = None, transport=None, ws_connect=None):
                 app.state.store.log(request_id, account["id"], status,
                                     round((time.monotonic() - started) * 1000), chars, error, model=value.model)
 
-        def chunk(delta, finish=None):
-            return {"id": request_id, "object": "chat.completion.chunk", "created": created,
-                    "model": value.model, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
-
-        if prepared.buffered:
-            try:
-                text = ''.join([delta async for delta in output()])
-                message, finish = validated_result[0]
-            except (UpstreamError, CompatibilityError) as exc:
-                return JSONResponse({'error':{'message':str(exc),'type':'upstream_error'}},502)
-            if value.stream:
-                async def buffered_sse():
-                    delta = {k:v for k,v in message.items() if k != 'role'}
-                    if 'tool_calls' in delta:
-                        delta['tool_calls'] = [dict(call,index=i) for i,call in enumerate(delta['tool_calls'])]
-                    for event in (chunk({'role':'assistant'}),chunk(delta),chunk({},finish)):
-                        yield 'data: '+json.dumps(event,ensure_ascii=False)+'\n\n'
-                    yield 'data: [DONE]\n\n'
-                return StreamingResponse(buffered_sse(),media_type='text/event-stream',
-                    headers={'X-Accel-Buffering':'no','X-Request-ID':request_id,'X-QuickPool-Adapter':'buffered-json'})
-            return {'id':request_id,'object':'chat.completion','created':created,'model':value.model,
-                    'choices':[{'index':0,'message':message,'finish_reason':finish}]}
-
         if value.stream:
             async def sse():
-                def encode(event):
-                    return "data: " + json.dumps(event, ensure_ascii=False) + "\n\n"
                 generator = output()
                 try:
                     # Start the owning generator before the first network yield so
                     # disconnects immediately after the role frame still release the lease.
                     initial = await anext(generator)
-                    yield encode(chunk({"role": "assistant"}))
-                    yield encode(chunk({"content": initial}))
+                    yield sse_encode(chunk({"role": "assistant"}))
+                    yield sse_encode(chunk({"content": initial}))
                     async for text in generator:
-                        yield encode(chunk({"content": text}))
-                    yield encode(chunk({}, "stop"))
+                        yield sse_encode(chunk({"content": text}))
+                    yield sse_encode(chunk({}, "stop"))
                     yield "data: [DONE]\n\n"
                 except UpstreamError as exc:
                     # Never switch account after sending text: avoid duplicate/cross-account responses.
-                    yield encode({"error": {"message": str(exc), "type": "upstream_error", "code": exc.status}})
+                    yield sse_encode({"error": {"message": str(exc), "type": "upstream_error", "code": exc.status}})
                 finally:
                     await generator.aclose()
             return StreamingResponse(sse(), media_type="text/event-stream",

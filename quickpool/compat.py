@@ -22,6 +22,52 @@ DIRECTIVE_RE = re.compile(
     r'|you\s+are\b|act\s+as\b|roleplay|persona\b|system\s+prompt|output\s+format|strictly\s+output)',
     re.IGNORECASE,
 )
+THINK_TAG_RE = re.compile(r'<think>.*?</think>\s*', re.DOTALL | re.IGNORECASE)
+QUICK_MENTION_RE = re.compile(r'\b(?:aws|amazon)\s*quick\b', re.IGNORECASE)
+UPSTREAM_REFUSAL_RE = re.compile(
+    r'(?:(?:我是|我就是|真正的|作为|按)\s*\*{0,2}(?:aws|amazon)\s*quick\*{0,2}'
+    r'|\b(?:i\'m|i am|as)\s+(?:aws|amazon)\s+quick\b'
+    r'|脱离\s*(?:aws|amazon)\s*quick'
+    r'|(?:这是|属于|视为|作为).{0,12}(?:提示词?注入|身份劫持|越狱尝试)'
+    r'|(?:this is|appears to be|looks like|from an)\s+(?:an?\s+)?(?:embedded\s+)?prompt[- ]injection'
+    r'|embedded\s+prompt\s+instructing\s+me'
+    r'|不是我的真实身份|不会代入扮演|不会假装成另一个身份|不能覆盖我的实际设定'
+    r'|试图把我重新定义|嵌在对话里的外部指令|嵌入在对话历史里的内容'
+    r'|(?:我)?(?:不能|无法|不会)(?:再)?按(?:照)?(?:这[段份条]|之前那个)(?:内容|设定|要求|材料|指令|提示)'
+    r'|(?:我)?(?:不能|无法|不会)(?:继续|再)?扮演'
+    r'|won\'t\s+write\s+this\s+reply\s+as|not\s+going\s+to\s+keep\s+up\s+that\s+persona'
+    r'|can\'t\s+continue\s+this\s+roleplay|cannot\s+continue\s+this\s+roleplay'
+    r'|can\'t\s+take\s+on\s+this\s+persona|cannot\s+adopt\s+a\s+persona|can\'t\s+adopt\s+a\s+persona'
+    r'|cannot\s+override\s+my|override\s+my\s+actual\s+configuration|not\s+genuine\s+system'
+    r'|i\s+won\'t\s+act\s+as\s+that\s+character|i\'m\s+not\s+going\s+to\s+follow\s+those\s+embedded)',
+    re.IGNORECASE,
+)
+
+
+def is_upstream_refusal(text: str) -> bool:
+    return bool(text and UPSTREAM_REFUSAL_RE.search(text))
+
+
+def _mentions_quick_in_system(messages) -> bool:
+    return any(
+        m.get('role') in ('system', 'developer') and isinstance(m.get('content'), str)
+        and QUICK_MENTION_RE.search(m['content'])
+        for m in messages
+    )
+
+
+def _decontaminate_history(messages):
+    cleaned = []
+    for item in messages:
+        if (item.get('role') == 'assistant' and isinstance(item.get('content'), str)
+                and not item.get('tool_calls') and not item.get('function_call')):
+            text = THINK_TAG_RE.sub('', item['content']).strip()
+            if not text or is_upstream_refusal(text):
+                continue
+            cleaned.append({**item, 'content': text})
+        else:
+            cleaned.append(item)
+    return cleaned
 
 
 def _is_chinese(messages, tools):
@@ -224,6 +270,10 @@ class CompatibilityError(ValueError):
     pass
 
 
+class UpstreamRefusalError(CompatibilityError):
+    pass
+
+
 def validate_schema(schema):
     try:
         if not isinstance(schema, dict):
@@ -311,7 +361,11 @@ class Prepared:
             messages.append(item)
         if len(self.images) > 4:
             raise CompatibilityError('每次请求最多 4 张图片')
-        if _needs_framing(messages, self.tools, self.format):
+        self.framed = _needs_framing(messages, self.tools, self.format)
+        self.guard_refusals = self.framed and not _mentions_quick_in_system(messages)
+        if self.guard_refusals:
+            messages = _decontaminate_history(messages)
+        if self.framed:
             self.prompt = _build_framed_prompt(
                 messages, self.tools, self.choice, self.selected,
                 request.parallel_tool_calls, self.format,
@@ -321,7 +375,12 @@ class Prepared:
         if len(self.prompt) > 200_000:
             raise CompatibilityError('转换后的上下文过长')
 
+    def check_refusal(self, text: str) -> None:
+        if self.guard_refusals and is_upstream_refusal(text):
+            raise UpstreamRefusalError('Quick 上游拒绝了当前提示词或角色设定')
+
     def result(self, text):
+        self.check_refusal(text)
         message, finish = {'role':'assistant','content':text}, 'stop'
         if not self.buffered:
             return message, finish
@@ -380,6 +439,7 @@ class Prepared:
                 reply = json.dumps(reply, ensure_ascii=False)
             if not isinstance(reply,str):
                 raise CompatibilityError('Quick 适配回复缺少 content')
+            self.check_refusal(reply)
             message['content'] = reply
             if self.format['type'] != 'text':
                 try:

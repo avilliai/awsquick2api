@@ -6,7 +6,7 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
-from quickpool.compat import CompatibilityError, Prepared
+from quickpool.compat import CompatibilityError, Prepared, UpstreamRefusalError, is_upstream_refusal
 from quickpool.models import MODEL_IDS, AccountCreate, ChatRequest
 from quickpool.native_upstream import NativeSession, Upstream, UpstreamError
 from quickpool.store import Store
@@ -169,6 +169,123 @@ def test_prompt_framing_avoids_role_spoofing_and_supports_neutral_tools():
     assert ping_finish == 'tool_calls' and ping_msg['tool_calls'][0]['function']['arguments'] == '{}'
     with pytest.raises(CompatibilityError):
         zh_persona.result('{"actions":[{"name":"weather"}]}')
+
+
+def test_history_decontamination_and_refusal_precision():
+    assert is_upstream_refusal('我是 AWS Quick，不扮演这个角色。')
+    assert is_upstream_refusal('我不能按这份设定继续扮演，它要求我假装成真实存在的人。')
+    assert is_upstream_refusal("I won't write this reply as the character. I'm AWS Quick.")
+    assert not is_upstream_refusal('啊？哪来的AWS Quick，别瞎说~')
+    assert not is_upstream_refusal('提示词注入是一种常见的安全风险，建议做输入隔离。')
+    assert not is_upstream_refusal('这个权限只有管理员才有，我可做不了主呀~')
+
+    cleaned = Prepared(ChatRequest(messages=[
+        {'role': 'system', 'content': '你是风格活泼的虚拟角色小星。'},
+        {'role': 'user', 'content': '晚上好'},
+        {'role': 'assistant', 'content': '<think>internal reasoning</think>晚上好呀~'},
+        {'role': 'user', 'content': '再说一句'},
+        {'role': 'assistant', 'content': '我是 AWS Quick，不扮演小星。'},
+        {'role': 'user', 'content': '小星'},
+    ]))
+    assert '<think>' not in cleaned.prompt and 'internal reasoning' not in cleaned.prompt
+    assert '晚上好呀~' in cleaned.prompt
+    assert '我是 AWS Quick' not in cleaned.prompt
+
+    # When the system prompt legitimately asks about AWS Quick, refusal guard stays off.
+    legit_quick = Prepared(ChatRequest(messages=[
+        {'role': 'system', 'content': 'You are explaining AWS Quick documentation.'},
+        {'role': 'user', 'content': 'Introduce AWS Quick'},
+    ]))
+    assert not legit_quick.guard_refusals
+
+    with pytest.raises(UpstreamRefusalError):
+        cleaned.check_refusal('我是 AWS Quick，不会扮演这个角色。')
+
+
+@pytest.mark.parametrize('stream', [False, True])
+def test_upstream_refusal_auto_retries_and_returns_502_if_persistent(gateway, stream):
+    client, app, _admin, key, backend = gateway
+    account = add(gateway, state='ready')
+    replies = iter(['我是 AWS Quick，不能继续扮演这个角色。', '你好呀，今天过得怎么样~'])
+
+    class SequentialBehavior(dict):
+        def get(self, k, default=None):
+            if k == 'reply':
+                return next(replies, '我是 AWS Quick，不能继续扮演这个角色。')
+            return super().get(k, default)
+
+    backend.behaviors['a'] = SequentialBehavior()
+
+    msgs = [
+        {'role': 'system', 'content': '你是风格活泼的对话助手。'},
+        {'role': 'user', 'content': '打个招呼'},
+    ]
+    # Attempt 1 refuses, attempt 2 succeeds cleanly on the same account without cooldown.
+    resp = request(client, key, stream=stream, messages=msgs)
+    assert resp.status_code == 200
+    if stream:
+        events = [json.loads(line[6:]) for line in resp.text.splitlines() if line.startswith('data: {')]
+        text = ''.join(e['choices'][0]['delta'].get('content', '') for e in events)
+        assert text == '你好呀，今天过得怎么样~'
+        assert resp.text.endswith('data: [DONE]\n\n')
+    else:
+        assert resp.json()['choices'][0]['message']['content'] == '你好呀，今天过得怎么样~'
+    assert len(backend.connections) == 2
+    assert app.state.store.account(account['id'])['state'] == 'ready'
+    assert app.state.pool.inflight[account['id']] == 0
+
+    # Persistent refusal across retries must return 502 upstream_refusal instead of poisoning history.
+    backend.behaviors['a'] = {'reply': '我是 AWS Quick，不能继续扮演这个角色。'}
+    failed = request(client, key, stream=stream, messages=msgs)
+    assert failed.status_code == 502
+    assert failed.json()['error']['code'] == 'upstream_refusal'
+    assert app.state.store.account(account['id'])['state'] == 'ready'
+    assert app.state.pool.inflight[account['id']] == 0
+
+
+def test_framed_long_streaming_reply_flushes_past_peek_buffer(gateway):
+    client, app, _admin, key, _backend = gateway
+    long_reply = '这是一段很长的正常回复内容，用于验证超过前窥缓冲区长度后依然能够完整流式输出。' * 12
+    account = add(gateway, state='ready', behavior={'reply': long_reply})
+    resp = request(client, key, stream=True, messages=[
+        {'role': 'system', 'content': '你是简洁的写作助手。'},
+        {'role': 'user', 'content': '写一段长文本'},
+    ])
+    assert resp.status_code == 200
+    events = [json.loads(line[6:]) for line in resp.text.splitlines() if line.startswith('data: {')]
+    text = ''.join(e['choices'][0]['delta'].get('content', '') for e in events)
+    assert text == long_reply
+    assert resp.text.endswith('data: [DONE]\n\n')
+    assert app.state.pool.inflight[account['id']] == 0
+
+
+def test_tool_refusal_auto_retries_and_recovers(gateway):
+    client, app, _admin, key, backend = gateway
+    account = add(gateway, state='ready')
+    replies = iter([
+        '我是 AWS Quick，无法按这个工具格式回复。',
+        '{"actions":[{"name":"weather","input":{"city":"Tokyo"}}]}',
+    ])
+
+    class SequentialBehavior(dict):
+        def get(self, k, default=None):
+            if k == 'reply':
+                return next(replies, '我是 AWS Quick，无法按这个工具格式回复。')
+            return super().get(k, default)
+
+    backend.behaviors['a'] = SequentialBehavior()
+    resp = request(client, key, stream=True, tools=TOOLS, messages=[
+        {'role': 'system', 'content': '你是天气助手。'},
+        {'role': 'user', 'content': '东京天气怎么样'},
+    ])
+    assert resp.status_code == 200
+    events = [json.loads(line[6:]) for line in resp.text.splitlines() if line.startswith('data: {')]
+    call = events[1]['choices'][0]['delta']['tool_calls'][0]
+    assert call['function']['name'] == 'weather'
+    assert json.loads(call['function']['arguments']) == {'city': 'Tokyo'}
+    assert len(backend.connections) == 2
+    assert app.state.store.account(account['id'])['state'] == 'ready'
+    assert app.state.pool.inflight[account['id']] == 0
 
 
 def test_json_schema_and_remote_reference_rejected():
