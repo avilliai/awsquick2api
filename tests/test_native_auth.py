@@ -234,3 +234,109 @@ async def test_missing_refresh_token_response_preserves_previous_generation(setu
     events = store.auth_events(account_id)
     assert events[1]['details']['has_refresh_token'] is False
     assert events[0]['details']['refresh_sha256'] == events[2]['details']['refresh_sha256']
+
+
+async def test_cross_device_manual_callback_two_step_and_security(tmp_path):
+    from urllib.parse import urlencode
+
+    from fastapi.testclient import TestClient
+
+    from quickpool.main import create_app
+
+    async def handle(request):
+        body = json.loads(request.content)
+        if request.url.path == '/client/register':
+            return httpx.Response(200, json={'clientId': 'fixture', 'clientSecret': 'PRIVATE_CLIENT'})
+        if request.url.path == '/token':
+            assert body['code'] == 'PRIVATE_CODE'
+            return httpx.Response(200, json={'accessToken': 'PRIVATE_ACCESS',
+                                             'refreshToken': 'PRIVATE_REFRESH', 'expiresIn': 3600})
+        return httpx.Response(200, json={'userInfo': {'awsAccountId': '111122223333'}})
+
+    app = create_app(tmp_path, transport=httpx.MockTransport(handle))
+    with TestClient(app, client=('203.0.113.10', 54321)) as client:
+        # Use ephemeral port so test does not conflict with any local service.
+        app.state.auth.port = 0
+        admin = {'Authorization': 'Bearer ' + app.state.store.admin_key}
+        api_key = {'Authorization': 'Bearer ' + app.state.store.api_key}
+        first = client.post('/api/accounts', headers=admin, json={'name': 'remote-a'}).json()
+        other = client.post('/api/accounts', headers=admin, json={'name': 'remote-b'}).json()
+
+        # Remote admin client must be allowed to initiate login.
+        started = client.post(f"/api/accounts/{first['id']}/login", headers=admin,
+                              json={'provider': 'social', 'region': 'us-east-1'})
+        assert started.status_code == 200, started.text
+        port = started.json()['callback_port']
+        assert started.json()['authorization_url'].startswith('https://quick.aws.com/sn?qwSurface=desktop')
+        status_before = client.get(f"/api/accounts/{first['id']}/auth/status", headers=admin).json()
+        assert status_before['authorization_url'] == started.json()['authorization_url']
+
+        # API key cannot submit callbacks.
+        assert client.post(f"/api/accounts/{first['id']}/auth/callback", headers=api_key,
+                           json={'callback_url': f'http://localhost:{port}/callback?nonce=x'}).status_code == 401
+
+        login = app.state.auth.logins[first['id']]
+        step1_query = urlencode(discovery_query(login))
+        # Reject HTTPS entry URL, non-loopback URL, wrong port, fragment, and cross-account submission.
+        for bad in [
+            started.json()['authorization_url'],
+            f'http://evil.invalid:{port}/callback?{step1_query}',
+            f'http://localhost:{port + 1}/callback?{step1_query}',
+            f'http://localhost:{port}/callback?{step1_query}#frag',
+        ]:
+            resp = client.post(f"/api/accounts/{first['id']}/auth/callback", headers=admin,
+                               json={'callback_url': bad})
+            assert resp.status_code == 400 and login.nonce not in resp.text
+
+        # Cross-account submission is rejected.
+        client.post(f"/api/accounts/{other['id']}/login", headers=admin, json={'provider': 'social'})
+        wrong_acct = client.post(f"/api/accounts/{other['id']}/auth/callback", headers=admin,
+                                 json={'callback_url': f'http://localhost:{port}/callback?{step1_query}'})
+        assert wrong_acct.status_code == 400
+
+        # Step 1 manual paste without http:// scheme succeeds and returns updated AWS OAuth authorize URL.
+        step1 = client.post(f"/api/accounts/{first['id']}/auth/callback", headers=admin,
+                            json={'callback_url': f'localhost:{port}/callback?{step1_query}'})
+        assert step1.status_code == 200, step1.text
+        data1 = step1.json()
+        assert data1['step'] == 'discovery' and data1['status'] == 'awaiting_authorization'
+        assert data1['authorization_url'].startswith('https://oidc.us-east-1.amazonaws.com/authorize?')
+        assert client.get(f"/api/accounts/{first['id']}/auth/status", headers=admin).json()['authorization_url'] == data1['authorization_url']
+
+        # Re-submitting step 1 gives a clear 409 guiding user to step 2.
+        replay1 = client.post(f"/api/accounts/{first['id']}/auth/callback", headers=admin,
+                              json={'callback_url': f'http://localhost:{port}/callback?{step1_query}'})
+        assert replay1.status_code == 409
+
+        # Step 2 manual paste without trailing slash completes PKCE exchange and saves credentials.
+        step2_url = f'http://127.0.0.1:{port}?code=PRIVATE_CODE&state={login.state}'
+        step2 = client.post(f"/api/accounts/{first['id']}/auth/callback", headers=admin,
+                            json={'callback_url': step2_url})
+        assert step2.status_code == 200, step2.text
+        assert step2.json()['step'] == 'complete' and step2.json()['status'] == 'authorized'
+        assert step2.json()['authorization_url'] == ''
+        assert app.state.store.credentials(first['id'])['access_token'] == 'PRIVATE_ACCESS'
+        assert app.state.store.account(first['id'])['aws_account_id'] == '111122223333'
+        # Replaying step 2 fails cleanly and never echoes code.
+        replay2 = client.post(f"/api/accounts/{first['id']}/auth/callback", headers=admin,
+                              json={'callback_url': step2_url})
+        assert replay2.status_code == 400 and 'PRIVATE_CODE' not in replay2.text
+
+
+async def test_begin_succeeds_for_manual_paste_when_callback_port_busy(tmp_path):
+    store = Store(tmp_path)
+    account = store.create_account(AccountCreate(name='busy-port'))
+    blocker = await asyncio.start_server(lambda r, w: None, '127.0.0.1', 0)
+    busy_port = blocker.sockets[0].getsockname()[1]
+    auth = NativeAuth(store, port=busy_port)
+    try:
+        started = await auth.begin(account['id'], 'social', 'us-east-1')
+        assert started['callback_port'] == busy_port
+        assert started['callback_listener_active'] is False
+        surface = parse_qs(urlsplit(started['authorization_url']).query)['qwSurface'][0]
+        assert f':{busy_port}:' in surface
+    finally:
+        await auth.close()
+        blocker.close()
+        await blocker.wait_closed()
+        store.close()

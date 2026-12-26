@@ -3,7 +3,7 @@ const $ = (selector) => document.querySelector(selector);
 const $$ = (selector) => [...document.querySelectorAll(selector)];
 const state = {admin: sessionStorage.getItem('quickpool-admin') || '', config: null, accounts: [], page: 'overview',
   code: 'python', keyVisible: false, apiKeys: [], selectedKeyId: '', keyLoadGeneration: 0, refreshing: false, authAccountId: null, authorizationUrl: '',
-  authGeneration: 0, authTimer: null, authStatus: 'none', authStarting: false, quotaRefreshing: false};
+  authGeneration: 0, authTimer: null, authStatus: 'none', authStarting: false, authSubmittingCallback: false, authPort: 18080, quotaRefreshing: false};
 const baseURL = location.origin + '/v1';
 let toastTimer;
 
@@ -176,8 +176,10 @@ async function loadLogs() {
 
 function stopAuthPolling() {
   clearTimeout(state.authTimer); state.authTimer = null; state.authGeneration += 1;
-  state.authStarting = false; $('#start-authorization').disabled = false;
+  state.authStarting = false; state.authSubmittingCallback = false; $('#start-authorization').disabled = false;
   $('#auth-provider').disabled = false; $('#auth-region').disabled = false;
+  if ($('#manual-callback-url')) { $('#manual-callback-url').disabled = false; }
+  if ($('#submit-callback')) { $('#submit-callback').disabled = false; }
 }
 function currentAuth(id, generation) {
   return state.admin && $('#login-dialog').open && state.authAccountId === id && state.authGeneration === generation;
@@ -195,11 +197,12 @@ function setAuthorizationUrl(value) {
   $('#copy-authorization-url').disabled = false;
 }
 function renderAuthStatus(result) {
-  const labels = {none:'尚未授权', awaiting_discovery:'正在发现 Quick 授权服务…',
-    awaiting_authorization:'等待你在浏览器中完成授权…', exchanging:'正在交换并保存授权令牌…',
+  const labels = {none:'尚未授权', awaiting_discovery:'等待第 1 步发现回调（本机将自动跳转，跨设备请粘贴 /callback 链接）…',
+    awaiting_authorization:'第 1 步已完成：请打开上方更新后的 AWS 登录链接完成登录与 MFA…', exchanging:'正在交换并保存授权令牌…',
     authorized:'授权已保存。请点击「实际测试」验证完整转发。', failed:'授权未完成，请重新生成链接。',
     expired:'授权已失效，请重新发起授权。'};
   state.authStatus = result.status || 'none';
+  if (result.callback_port) state.authPort = result.callback_port;
   text('#login-status', labels[state.authStatus] || '正在确认授权状态…');
   text('#login-error', result.error || '');
   let expiry = '';
@@ -210,9 +213,23 @@ function renderAuthStatus(result) {
   }
   text('#login-expiry', expiry);
   const pending = ['awaiting_discovery', 'awaiting_authorization', 'exchanging'].includes(state.authStatus);
+  const awaitingManual = ['awaiting_discovery', 'awaiting_authorization'].includes(state.authStatus);
   $('#cancel-authorization').hidden = !pending;
   $('#authorization-test').hidden = state.authStatus !== 'authorized';
   $('#start-authorization').textContent = pending ? '重新生成链接' : '生成授权链接 ↗';
+  $('#manual-callback-box').hidden = !awaitingManual;
+  if (awaitingManual) {
+    const port = state.authPort || 18080;
+    if (state.authStatus === 'awaiting_discovery') {
+      text('#manual-callback-hint', `第 1/2 步（获取登录页）：打开上方链接后，若浏览器跳转到 http://localhost:${port}/callback?... 提示无法访问，请复制地址栏中的完整链接粘贴到下方提交。`);
+      $('#manual-callback-url').placeholder = `http://localhost:${port}/callback?nonce=...`;
+    } else {
+      text('#manual-callback-hint', `第 2/2 步（换取令牌）：请打开上方刚更新的 AWS 登录链接完成登录与 MFA；若完成后跳转到 http://127.0.0.1:${port}/?code=... 提示无法访问，请再次复制地址栏完整链接粘贴到下方提交。`);
+      $('#manual-callback-url').placeholder = `http://127.0.0.1:${port}/?code=...&state=...`;
+    }
+  } else {
+    $('#manual-callback-url').value = '';
+  }
   if (['authorized', 'failed', 'expired', 'none'].includes(state.authStatus)) {
     $('#authorization-link-box').hidden = true;
     $('#copy-authorization-url').disabled = true;
@@ -236,9 +253,46 @@ async function pollAuthStatus(id, generation) {
   }
   if (currentAuth(id, generation)) state.authTimer = setTimeout(() => pollAuthStatus(id, generation), 3000);
 }
+async function submitManualCallback() {
+  if (state.authSubmittingCallback || !state.authAccountId) return;
+  const input = $('#manual-callback-url');
+  const callbackUrl = input.value.trim();
+  if (!callbackUrl) { text('#login-error', '请先粘贴浏览器地址栏中的完整回调链接'); input.focus(); return; }
+  const id = state.authAccountId; const generation = state.authGeneration;
+  state.authSubmittingCallback = true;
+  const button = $('#submit-callback'); button.disabled = true; input.disabled = true;
+  text('#login-error', '');
+  try {
+    const result = await api(`/api/accounts/${encodeURIComponent(id)}/auth/callback`, {
+      method: 'POST', body: JSON.stringify({callback_url: callbackUrl}),
+    });
+    if (!currentAuth(id, generation)) return;
+    input.value = '';
+    if (result.authorization_url) setAuthorizationUrl(result.authorization_url);
+    else if (result.status === 'authorized') setAuthorizationUrl('');
+    renderAuthStatus(result);
+    if (result.step === 'discovery') {
+      toast('第 1/2 步完成：请打开上方更新后的 AWS 登录链接继续');
+    } else if (result.status === 'authorized') {
+      stopAuthPolling();
+      toast('授权已保存，请点击「实际测试」');
+      await refresh();
+    }
+  } catch (error) {
+    if (currentAuth(id, generation)) {
+      text('#login-error', error.message);
+      input.focus();
+    }
+  } finally {
+    if (state.authAccountId === id && state.authGeneration === generation) {
+      state.authSubmittingCallback = false; button.disabled = false; input.disabled = false;
+    }
+  }
+}
 function openAuthorization(account) {
   stopAuthPolling(); state.authAccountId = account.id; state.authStarting = false;
   text('#login-account-name', account.name); text('#login-error', ''); text('#login-expiry', '');
+  $('#manual-callback-url').value = '';
   $('#auth-provider').value = ['enterprise', 'gateway'].includes(account.auth_provider) ? 'enterprise' : 'social';
   $('#auth-region').value = account.region || 'us-east-1';
   $('#start-authorization').disabled = false; $('#cancel-authorization').disabled = false;
@@ -296,7 +350,7 @@ $('#auth-form').addEventListener('submit', async event => {
   } catch (error) { text('#auth-error', error.message); }
   finally { button.disabled = false; }
 });
-$('#logout').addEventListener('click', () => { closeCopyDialog(); stopAuthPolling(); if ($('#login-dialog').open) $('#login-dialog').close(); sessionStorage.removeItem('quickpool-admin'); state.admin = ''; state.config = null; state.keyVisible = false; state.apiKeys = []; state.selectedKeyId = ''; state.accounts = []; $('#api-keys-body').replaceChildren(); $('#api-key-select').replaceChildren(); text('#api-key-count', ''); renderAccounts(); renderCode(); showAuth(); });
+$('#logout').addEventListener('click', () => { closeCopyDialog(); stopAuthPolling(); if ($('#manual-callback-url')) $('#manual-callback-url').value = ''; if ($('#login-dialog').open) $('#login-dialog').close(); sessionStorage.removeItem('quickpool-admin'); state.admin = ''; state.config = null; state.keyVisible = false; state.apiKeys = []; state.selectedKeyId = ''; state.accounts = []; $('#api-keys-body').replaceChildren(); $('#api-key-select').replaceChildren(); text('#api-key-count', ''); renderAccounts(); renderCode(); showAuth(); });
 $('#refresh').addEventListener('click', refresh);
 $('#add-account').addEventListener('click', () => { $('#account-dialog').showModal(); $('#account-name').focus(); });
 $('#account-search').addEventListener('input', renderAccounts);
@@ -341,8 +395,10 @@ $('#cancel-authorization').addEventListener('click', async event => {
   } catch (error) { if (currentAuth(id, generation)) text('#login-error', error.message); }
   finally { button.disabled = false; }
 });
-$('#login-dialog').addEventListener('close', stopAuthPolling);
-$('#copy-authorization-url').addEventListener('click', () => state.authorizationUrl && copy(state.authorizationUrl));
+$('#login-dialog').addEventListener('close', () => { stopAuthPolling(); $('#manual-callback-url').value = ''; });
+$('#copy-authorization-url').addEventListener('click', () => state.authorizationUrl && copy(state.authorizationUrl, '授权链接'));
+$('#submit-callback').addEventListener('click', submitManualCallback);
+$('#manual-callback-url').addEventListener('keydown', event => { if (event.key === 'Enter') { event.preventDefault(); submitManualCallback(); } });
 $('#authorization-test').addEventListener('click', event => accountAction('test', state.authAccountId, event.currentTarget));
 $('#copy-endpoint').addEventListener('click', () => copy(baseURL));
 $('#copy-config-url').addEventListener('click', () => copy(baseURL));

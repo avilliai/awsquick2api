@@ -86,6 +86,7 @@ class Login:
     status: str = 'awaiting_discovery'
     error: str = ''
     manifest: dict = field(default_factory=dict)
+    authorization_url: str = ''
 
     @property
     def challenge(self):
@@ -109,13 +110,15 @@ class NativeAuth:
         return httpx.AsyncClient(transport=self.transport, timeout=30, trust_env=False,
                                  follow_redirects=False)
 
-    async def _listen(self):
+    async def _listen(self, *, optional=False):
         async with self.start_lock:
             if self.servers:
-                return
+                return True
             try:
                 server = await asyncio.start_server(self._http_callback, '127.0.0.1', self.port, limit=16384)
             except OSError:
+                if optional:
+                    return False
                 raise AuthError(409, f'本机授权回调端口 {self.port} 已被占用，请更换 QUICKPOOL_CALLBACK_PORT') from None
             self.servers.append(server)
             self.port = server.sockets[0].getsockname()[1]
@@ -123,11 +126,12 @@ class NativeAuth:
                 self.servers.append(await asyncio.start_server(self._http_callback, '::1', self.port, limit=16384))
             except OSError:
                 pass  # IPv4 is sufficient on hosts without IPv6.
+            return True
 
     async def begin(self, account_id, provider='social', region='us-east-1'):
         if provider not in ('enterprise', 'social') or not re.fullmatch(r'[a-z]{2}(?:-[a-z]+)+-\d', region):
             raise AuthError(422, '授权类型或区域无效')
-        await self._listen()
+        listener_active = await self._listen(optional=self.port != 0)
         self.cancel(account_id)
         # Bound retained nonce/state material; expire abandoned browser flows.
         now = time.time()
@@ -139,9 +143,12 @@ class NativeAuth:
             base = f'https://{region}.quicksight.aws.amazon.com/sn/start/app-integrations/quickwork-enterprise-login'
         else:
             base = 'https://quick.aws.com/sn'
-        return {'authorization_url': base + '?' + urlencode({'qwSurface': surface}),
+        auth_url = base + '?' + urlencode({'qwSurface': surface})
+        login.authorization_url = auth_url
+        return {'authorization_url': auth_url,
                 'login_id': login.state, 'status': login.status,
-                'expires_at': login.created_at+900, 'callback_port': self.port}
+                'expires_at': login.created_at+900, 'callback_port': self.port,
+                'callback_listener_active': listener_active}
 
     def cancel(self, account_id):
         self.logins.pop(account_id, None)
@@ -150,15 +157,18 @@ class NativeAuth:
         account = self.store.account(account_id)
         login = self.logins.get(account_id)
         if login and time.time()-login.created_at > 900:
-            login.status, login.error = 'expired', '授权链接已过期，请重新发起授权'
+            login.status, login.error, login.authorization_url = 'expired', '授权链接已过期，请重新发起授权', ''
         status = login.status if login else ('authorized' if account['configured'] else 'none')
         error = login.error if login else ''
         if account['state'] == 'expired' and (not login or login.status == 'authorized'):
             status, error = 'expired', account['last_error'] or '原生授权已失效，需要重新授权'
+        expires_at = (login.created_at + 900) if (login and status.startswith('awaiting_')) else account['token_expires_at']
+        auth_url = login.authorization_url if (login and status in ('awaiting_discovery', 'awaiting_authorization')) else ''
         return {'status': status,
                 'provider': account['auth_provider'] or (login.provider if login else ''),
                 'has_refresh_token': account['has_refresh_token'],
-                'expires_at': account['token_expires_at'], 'error': error}
+                'expires_at': expires_at, 'error': error,
+                'authorization_url': auth_url, 'callback_port': self.port}
 
     @staticmethod
     def _fingerprint(value):
@@ -178,13 +188,15 @@ class NativeAuth:
 
     async def discovery(self, query):
         login = self._find(query.get('nonce', ''), nonce=True)
+        if login.status == 'awaiting_authorization':
+            raise AuthError(409, '发现回调已处理完成，请打开上方更新后的授权链接完成登录，再粘贴最终的回调地址')
         if login.status != 'awaiting_discovery':
             raise AuthError(409, login.error or '此授权发现回调已被使用，请返回 QuickPool 查看状态')
         login.status = 'discovering'
         try:
             return await self._discovery(query)
         except (AuthError, httpx.HTTPError, ValueError, KeyError) as error:
-            login.status = 'failed'
+            login.status, login.authorization_url = 'failed', ''
             login.error = str(error) if isinstance(error, AuthError) else '原生授权发现暂时失败'
             raise AuthError(getattr(error, 'status', 502), login.error) from None
 
@@ -221,8 +233,10 @@ class NativeAuth:
         else:
             form['scope'] = 'quicksight:read_write'
             form['prompt'] = 'login'
+        authorize_url = manifest['authEndpoint'] + ('&' if '?' in manifest['authEndpoint'] else '?') + urlencode(form)
         login.status = 'awaiting_authorization'
-        return manifest['authEndpoint'] + ('&' if '?' in manifest['authEndpoint'] else '?') + urlencode(form)
+        login.authorization_url = authorize_url
+        return authorize_url
 
     async def _register_idc(self, query):
         region = query.get('idcRegion', 'us-east-1')
@@ -344,10 +358,57 @@ class NativeAuth:
                 self._saved(login.account_id, credentials)
                 login.status = 'authorized'
                 # Erase one-use verifier, nonce and authorization state promptly.
-                login.verifier = login.nonce = login.state = ''
+                login.verifier = login.nonce = login.state = login.authorization_url = ''
             except (AuthError, httpx.HTTPError, ValueError, KeyError) as error:
-                login.status, login.error = 'failed', str(error) if isinstance(error, AuthError) else '授权服务暂时不可用'
+                login.status, login.authorization_url = 'failed', ''
+                login.error = str(error) if isinstance(error, AuthError) else '授权服务暂时不可用'
                 raise AuthError(getattr(error, 'status', 502), login.error) from None
+
+    async def submit_callback(self, account_id, callback_url):
+        if not isinstance(callback_url, str):
+            raise AuthError(400, '回调地址无效')
+        raw = callback_url.strip()
+        if not raw or len(raw) > 8192 or any(ch.isspace() or ord(ch) < 32 for ch in raw):
+            raise AuthError(400, '请粘贴单条完整的回调链接（不要包含空格或换行）')
+        if raw.lower().startswith(('localhost:', '127.0.0.1:', '[::1]:')):
+            raw = 'http://' + raw
+        try:
+            url = urlsplit(raw)
+            port = url.port
+        except ValueError:
+            raise AuthError(400, '回调链接格式无效') from None
+        host = (url.hostname or '').lower()
+        if url.username or url.password or url.fragment:
+            raise AuthError(400, '回调链接包含不受支持的片段或凭据信息')
+        if url.scheme == 'https':
+            raise AuthError(400, '请粘贴浏览器跳转失败后地址栏中的 http://127.0.0.1 或 http://localhost 回调链接，而不是授权入口链接')
+        if url.scheme != 'http' or host not in ('localhost', '127.0.0.1', '::1'):
+            raise AuthError(400, '回调地址必须是本机回调链接（http://localhost 或 http://127.0.0.1）')
+        if port is not None and port != self.port:
+            raise AuthError(400, f'回调端口不匹配（当前服务端口为 {self.port}）')
+        try:
+            pairs = parse_qs(url.query, keep_blank_values=True, max_num_fields=35)
+        except ValueError:
+            raise AuthError(400, '授权回调参数过多或格式无效') from None
+        if not pairs or any(len(values) != 1 for values in pairs.values()):
+            raise AuthError(400, '授权回调缺少参数或包含重复字段')
+        query = {k: v[0] for k, v in pairs.items()}
+        login = self.logins.get(account_id)
+        if not login or time.time() - login.created_at >= 900:
+            raise AuthError(400, '当前账号没有进行中的授权，或授权链接已过期，请重新生成链接')
+        if url.path in ('/callback', '/callback/'):
+            nonce = query.get('nonce', '')
+            if not nonce or not login.nonce or not hmac.compare_digest(login.nonce, nonce):
+                raise AuthError(400, '发现回调与当前账号的授权会话不匹配，请确认粘贴了最新一次回调链接')
+            authorize_url = await self.discovery(query)
+            return {**self.status(account_id), 'step': 'discovery', 'authorization_url': authorize_url}
+        if url.path in ('', '/'):
+            state = query.get('state', '')
+            if not state or not login.state or not hmac.compare_digest(login.state, state):
+                raise AuthError(400, '授权回调与当前账号的授权会话不匹配，请确认粘贴了最新一次回调链接')
+            await self.complete(query)
+            return {**self.status(account_id), 'step': 'complete'}
+        raise AuthError(400, '回调路径无效，请粘贴浏览器地址栏中完整的 /callback 或 /?code=... 回调链接')
 
     async def user_info(self, credentials):
         endpoint = trusted_url(credentials['tenantUrl']).rstrip('/') + '/integration/quick-work/user-info'

@@ -51,6 +51,11 @@ class NativeLoginRequest(BaseModel):
     region: str = Field(default='us-east-1', pattern=r'^[a-z]{2}(?:-[a-z]+)+-\d$')
 
 
+class NativeCallbackRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    callback_url: str = Field(min_length=1, max_length=8192, repr=False)
+
+
 class Message(BaseModel):
     model_config = ConfigDict(extra='allow')
     role: Literal["system", "developer", "user", "assistant", "tool", "function"]

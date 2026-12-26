@@ -68,8 +68,13 @@
       <p class="muted">使用 Quick 桌面客户端的 PKCE 授权流程。请在自己的 Edge 中完成登录与 MFA，服务收到授权后自动保存并刷新令牌。</p>
       <div class="notice">多账号请使用不同的 Edge 配置文件或 InPrivate 窗口登录。不要为了切换账号退出已有 Quick 网页会话；网页注销可能使该账号的原生授权随后失效。</div>
       <div class="form-columns"><div><label for="auth-provider">账号类型</label><select id="auth-provider" class="model-select"><option value="social">个人账号 · Google / GitHub 等</option><option value="enterprise">企业 QuickSight 账号</option></select></div><div><label for="auth-region">AWS 区域</label><input id="auth-region" value="us-east-1" placeholder="us-east-1" required maxlength="40" pattern="[a-z0-9-]+" autocomplete="off"></div></div>
-      <div class="login-steps"><p><b>1.</b> 选择账号类型与区域，生成授权链接。</p><button id="start-authorization" class="button primary" type="submit">生成授权链接 ↗</button><p><b>2.</b> 在 Edge 中打开链接。也可以复制后粘贴到自己的浏览器。</p>
+      <div class="login-steps"><p><b>1.</b> 选择账号类型与区域，生成授权链接。</p><button id="start-authorization" class="button primary" type="submit">生成授权链接 ↗</button><p><b>2.</b> 在 Edge 中打开链接（也可以复制后粘贴到自己的浏览器）。跨设备提交第 1 步回调后，此处会自动更新为 AWS 登录链接。</p>
         <div id="authorization-link-box" class="copy-field" hidden><code><a id="authorization-link" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">正在准备授权链接…</a></code><button type="button" class="icon-button" id="copy-authorization-url" aria-label="复制授权链接" disabled>⧉</button></div>
+        <div id="manual-callback-box" class="manual-callback" hidden>
+          <label for="manual-callback-url">跨设备手动回调（本机授权无需填写）</label>
+          <p id="manual-callback-hint" class="muted"></p>
+          <div class="callback-paste-row"><input id="manual-callback-url" type="text" autocomplete="off" spellcheck="false" placeholder="粘贴浏览器跳转失败后的 http://localhost:18080/... 完整链接"><button type="button" id="submit-callback" class="button">提交回调</button></div>
+        </div>
         <p><b>3.</b> 完成授权后，返回这里点击「实际测试」。</p>
       </div>
       <p id="login-status" class="muted" role="status" aria-live="polite">尚未授权</p><p id="login-expiry" class="muted"></p><p id="login-error" class="form-error" aria-live="polite"></p>

@@ -24,6 +24,7 @@ from .models import (
     AccountCreate,
     AccountPatch,
     ChatRequest,
+    NativeCallbackRequest,
     NativeLoginRequest,
     model_options,
 )
@@ -201,14 +202,19 @@ def create_app(data_dir: Path | None = None, transport=None, ws_connect=None):
         return JSONResponse({"detail": str(exc)}, exc.status)
 
     @app.post("/api/accounts/{account_id}/login", dependencies=[Depends(admin)])
-    async def login(account_id: str, request: Request, value: NativeLoginRequest | None = None):
+    async def login(account_id: str, value: NativeLoginRequest | None = None):
         value = value or NativeLoginRequest()
         get_account(account_id)
-        if not request.client or request.client.host not in ("127.0.0.1", "::1", "localhost", "testclient"):
-            raise HTTPException(403, "桌面授权须从回调服务所在本机发起")
         if app.state.pool.inflight[account_id]:
             raise HTTPException(409, "请等待当前账号请求结束")
         return await app.state.auth.begin(account_id, value.provider, value.region)
+
+    @app.post("/api/accounts/{account_id}/auth/callback", dependencies=[Depends(admin)])
+    async def auth_callback(account_id: str, value: NativeCallbackRequest):
+        get_account(account_id)
+        if app.state.pool.inflight[account_id]:
+            raise HTTPException(409, "请等待当前账号请求结束")
+        return await app.state.auth.submit_callback(account_id, value.callback_url)
 
     @app.get("/api/accounts/{account_id}/auth/status", dependencies=[Depends(admin)])
     async def auth_status(account_id: str):
