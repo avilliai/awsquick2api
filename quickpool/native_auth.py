@@ -24,6 +24,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 import httpx
 
 from .credential_lock import credential_lock
+from .proxy_pool import ProxyUnavailable
 
 CLIENT_VERSION = '1.2.4660'
 TRUSTED_SUFFIXES = ('.amazonaws.com', '.amazoncognito.com', '.aws.amazon.com',
@@ -94,8 +95,8 @@ class Login:
 
 
 class NativeAuth:
-    def __init__(self, store, *, port=18080, transport=None):
-        self.store, self.port, self.transport = store, port, transport
+    def __init__(self, store, *, port=18080, transport=None, proxy_pool=None):
+        self.store, self.port, self.transport, self.proxy_pool = store, port, transport, proxy_pool
         self.logins: dict[str, Login] = {}
         self.locks = defaultdict(asyncio.Lock)
         self.start_lock = asyncio.Lock()
@@ -106,9 +107,51 @@ class NativeAuth:
         self._failures = defaultdict(int)
         self._closing = False
 
-    def client(self):
-        return httpx.AsyncClient(transport=self.transport, timeout=30, trust_env=False,
-                                 follow_redirects=False)
+    def client(self, *, proxy: str | None = None):
+        timeout = httpx.Timeout(30.0, connect=8.0) if proxy else 30
+        kwargs = {'timeout': timeout, 'trust_env': False, 'follow_redirects': False}
+        if self.transport is not None:
+            kwargs['transport'] = self.transport
+        elif proxy:
+            kwargs['proxy'] = proxy
+        return httpx.AsyncClient(**kwargs)
+
+    async def _post(self, url, *, account_id=None, safe_retry_on_read_error=True, **kwargs):
+        pool = self.proxy_pool if (self.proxy_pool and self.proxy_pool.enabled and self.transport is None) else None
+        if pool is None:
+            async with self.client() as client:
+                return await client.post(url, **kwargs)
+        failed: set[str] = set()
+        proxy_attempts = 0
+        retryable = ((httpx.ProxyError, httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout, OSError)
+                     if safe_retry_on_read_error else
+                     (httpx.ProxyError, httpx.ConnectError, httpx.ConnectTimeout, OSError))
+        while True:
+            lease = None
+            if proxy_attempts < 2:
+                try:
+                    lease = await pool.select(account_id, exclude=failed)
+                except ProxyUnavailable as err:
+                    raise AuthError(503, str(err)) from None
+            elif not pool.allow_direct:
+                raise AuthError(503, '代理池候选代理均不可用')
+            proxy = lease.url if lease else None
+            started = time.monotonic()
+            try:
+                async with self.client(proxy=proxy) as client:
+                    response = await client.post(url, **kwargs)
+                if lease is not None:
+                    await pool.report_success(account_id, lease.url,
+                                              latency_ms=round((time.monotonic() - started) * 1000))
+                return response
+            except retryable as err:
+                if lease is not None:
+                    await pool.report_failure(account_id, lease.url, reason=type(err).__name__)
+                    failed.add(lease.url)
+                    proxy_attempts += 1
+                    if proxy_attempts < 2 or pool.allow_direct:
+                        continue
+                raise
 
     async def _listen(self, *, optional=False):
         async with self.start_lock:
@@ -205,7 +248,7 @@ class NativeAuth:
         gateway = 'namespace' in query
         if 'issuerUrl' in query and not gateway:
             # The IdC branch requires dynamic public-client registration.
-            manifest = await self._register_idc(query)
+            manifest = await self._register_idc(query, account_id=login.account_id)
             manifest['provider'] = 'social'
         else:
             keys = ('authEndpoint', 'tokenEndpoint', 'clientId', 'clientSecret', 'tenantUrl',
@@ -238,19 +281,18 @@ class NativeAuth:
         login.authorization_url = authorize_url
         return authorize_url
 
-    async def _register_idc(self, query):
+    async def _register_idc(self, query, *, account_id=None):
         region = query.get('idcRegion', 'us-east-1')
         if not re.fullmatch(r'[a-z]{2}(?:-[a-z]+)+-\d', region):
             raise AuthError(400, 'IdC 区域无效')
         issuer = discovery_url(query.get('issuerUrl', ''), 'issuerUrl')
         endpoint = f'https://oidc.{region}.amazonaws.com'
         redirect_uri = f'http://127.0.0.1:{self.port}'
-        async with self.client() as client:
-            response = await client.post(endpoint+'/client/register', json={
-                'clientName': 'AmazonQuick-Desktop', 'clientType': 'public',
-                'scopes': ['quicksight:read_write'],
-                'grantTypes': ['authorization_code', 'refresh_token'],
-                'redirectUris': [redirect_uri], 'issuerUrl': issuer})
+        response = await self._post(endpoint+'/client/register', account_id=account_id, json={
+            'clientName': 'AmazonQuick-Desktop', 'clientType': 'public',
+            'scopes': ['quicksight:read_write'],
+            'grantTypes': ['authorization_code', 'refresh_token'],
+            'redirectUris': [redirect_uri], 'issuerUrl': issuer})
         if response.status_code != 200:
             raise AuthError(502, f'AWS IdC 客户端注册失败（HTTP {response.status_code}，{self._error_code(response)}）')
         result = response.json()
@@ -282,13 +324,15 @@ class NativeAuth:
             self._audit(account_id, 'token_request', grant=form['grant_type'],
                         refresh_sha256=self._fingerprint(form.get('refresh_token')),
                         host=urlsplit(credentials['tokenEndpoint']).hostname)
-        async with self.client() as client:
-            if credentials.get('idc'):
-                names = {'grant_type': 'grantType', 'client_id': 'clientId', 'client_secret': 'clientSecret',
-                         'redirect_uri': 'redirectUri', 'code_verifier': 'codeVerifier', 'refresh_token': 'refreshToken'}
-                response = await client.post(credentials['tokenEndpoint'], json={names.get(k, k): v for k, v in form.items()})
-            else:
-                response = await client.post(credentials['tokenEndpoint'], data=form)
+        if credentials.get('idc'):
+            names = {'grant_type': 'grantType', 'client_id': 'clientId', 'client_secret': 'clientSecret',
+                     'redirect_uri': 'redirectUri', 'code_verifier': 'codeVerifier', 'refresh_token': 'refreshToken'}
+            response = await self._post(credentials['tokenEndpoint'], account_id=account_id,
+                                        safe_retry_on_read_error=False,
+                                        json={names.get(k, k): v for k, v in form.items()})
+        else:
+            response = await self._post(credentials['tokenEndpoint'], account_id=account_id,
+                                        safe_retry_on_read_error=False, data=form)
         if response.status_code != 200:
             code = self._error_code(response)
             if account_id:
@@ -347,7 +391,7 @@ class NativeAuth:
                 credentials = self._merge_tokens(login.manifest | {'_kind': 'desktop-oauth'}, tokens)
                 if not credentials.get('refresh_token'):
                     raise AuthError(409, '本次授权未返回 refresh_token，请重新授权并允许离线访问')
-                credentials['user_info'] = await self.user_info(credentials)
+                credentials['user_info'] = await self.user_info(credentials, account_id=login.account_id)
                 expected = self.store.account(login.account_id)['aws_account_id']
                 actual = credentials['user_info'].get('awsAccountId', '')
                 if expected and actual and expected != actual:
@@ -410,11 +454,10 @@ class NativeAuth:
             return {**self.status(account_id), 'step': 'complete'}
         raise AuthError(400, '回调路径无效，请粘贴浏览器地址栏中完整的 /callback 或 /?code=... 回调链接')
 
-    async def user_info(self, credentials):
+    async def user_info(self, credentials, *, account_id=None):
         endpoint = trusted_url(credentials['tenantUrl']).rstrip('/') + '/integration/quick-work/user-info'
-        async with self.client() as client:
-            response = await client.post(endpoint, json={}, headers={
-                'Authorization': 'Bearer '+credentials['access_token'], 'Content-Type': 'application/json'})
+        response = await self._post(endpoint, account_id=account_id, json={}, headers={
+            'Authorization': 'Bearer '+credentials['access_token'], 'Content-Type': 'application/json'})
         if response.status_code != 200:
             raise AuthError(403 if response.status_code in (401, 403) else 503, 'Quick 原生用户信息请求失败')
         value = response.json()

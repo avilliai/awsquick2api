@@ -7,6 +7,7 @@ import time
 import httpx
 
 from .native_auth import AuthError, trusted_url
+from .proxy_pool import ProxyUnavailable
 
 
 def normalize_usage(summary):
@@ -49,23 +50,59 @@ def gateway_usage(data):
 
 
 class Quotas:
-    def __init__(self,auth,transport=None):
-        self.auth,self.transport,self.cache = auth,transport,{}
+    def __init__(self, auth, transport=None, proxy_pool=None):
+        self.auth, self.transport, self.proxy_pool, self.cache = auth, transport, proxy_pool, {}
 
-    async def refresh(self,account_id):
+    def _client(self, proxy: str | None = None) -> httpx.AsyncClient:
+        timeout = httpx.Timeout(10.0, connect=6.0) if proxy else 10
+        kwargs = {'timeout': timeout, 'trust_env': False, 'follow_redirects': False}
+        if self.transport is not None:
+            kwargs['transport'] = self.transport
+        elif proxy:
+            kwargs['proxy'] = proxy
+        return httpx.AsyncClient(**kwargs)
+
+    async def _fetch(self, account_id, base, headers, gateway):
+        pool = self.proxy_pool if (self.proxy_pool and self.proxy_pool.enabled and self.transport is None) else None
+        failed: set[str] = set()
+        attempts = 0
+        while True:
+            lease = None
+            if pool is not None:
+                if attempts < 2:
+                    lease = await pool.select(account_id, exclude=failed)
+                elif not pool.allow_direct:
+                    raise ProxyUnavailable('代理池候选代理均不可用')
+            proxy = lease.url if lease else None
+            started = time.monotonic()
+            try:
+                async with self._client(proxy=proxy) as client:
+                    if gateway:
+                        response = await client.get(base+'/agenticmetering/v1/get-available-entitlement-units',
+                                                    headers=headers | {'Accept':'application/json'})
+                    else:
+                        response = await client.post(base+'/integration/quick-work/user-info',
+                                                     json={'excludeUserInfo':True}, headers=headers)
+                if lease is not None:
+                    await pool.report_success(account_id, lease.url,
+                                              latency_ms=round((time.monotonic() - started) * 1000))
+                return response
+            except (httpx.HTTPError, OSError) as err:
+                if lease is not None:
+                    await pool.report_failure(account_id, lease.url, reason=type(err).__name__)
+                    failed.add(lease.url)
+                    attempts += 1
+                    if attempts < 2 or pool.allow_direct:
+                        continue
+                raise
+
+    async def refresh(self, account_id):
         try:
             credentials = await self.auth.credentials(account_id)
             base = trusted_url(credentials['tenantUrl']).rstrip('/')
             headers = {'Authorization':'Bearer '+credentials['access_token']}
             gateway = credentials['provider'] in ('gateway','social_gateway')
-            async with httpx.AsyncClient(transport=self.transport,timeout=10,trust_env=False,
-                                         follow_redirects=False) as client:
-                if gateway:
-                    response = await client.get(base+'/agenticmetering/v1/get-available-entitlement-units',
-                                                headers=headers | {'Accept':'application/json'})
-                else:
-                    response = await client.post(base+'/integration/quick-work/user-info',
-                                                 json={'excludeUserInfo':True},headers=headers)
+            response = await self._fetch(account_id, base, headers, gateway)
             if response.status_code != 200:
                 result = {'status':'unavailable','reason':f'上游额度接口 HTTP {response.status_code}',
                           'updated_at':time.time()}
@@ -74,7 +111,7 @@ class Quotas:
                 result = normalize_usage(gateway_usage(data) if gateway else data.get('usageSummary'))
                 if gateway:
                     result['unit']='agent_minutes'
-        except (AuthError,httpx.HTTPError,ValueError,TypeError,KeyError):
+        except (AuthError, ProxyUnavailable, httpx.HTTPError, OSError, ValueError, TypeError, KeyError):
             result = {'status':'unavailable','reason':'暂时无法读取原生额度','updated_at':time.time()}
         self.cache[account_id] = result
         return result

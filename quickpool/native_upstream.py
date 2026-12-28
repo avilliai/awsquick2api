@@ -11,7 +11,13 @@ from urllib.parse import urlencode, urlsplit
 
 import httpx
 from websockets.asyncio.client import connect as websocket_connect
-from websockets.exceptions import ConnectionClosed, InvalidStatus, WebSocketException
+from websockets.exceptions import (
+    ConnectionClosed,
+    InvalidProxy,
+    InvalidStatus,
+    ProxyError,
+    WebSocketException,
+)
 
 from .native_auth import CLIENT_VERSION, AuthError, trusted_url
 from .native_protocol import (
@@ -26,6 +32,7 @@ from .native_protocol import (
     build_user_message,
     encode_message,
 )
+from .proxy_pool import ProxyUnavailable
 
 
 class UpstreamError(Exception):
@@ -66,13 +73,23 @@ class NativeSession:
 
 
 class Upstream:
-    def __init__(self, store, auth, *, connect=None, transport=None):
+    def __init__(self, store, auth, *, connect=None, transport=None, proxy_pool=None):
         self.store, self.auth = store, auth
         self.connect = connect or websocket_connect
         self.http_transport = transport
+        self.proxy_pool = proxy_pool
         self.outpost_ids = {}
 
-    async def session(self, account_id):
+    def _http_client(self, *, timeout: float, proxy: str | None = None) -> httpx.AsyncClient:
+        effective_timeout = httpx.Timeout(timeout, connect=min(timeout, 8.0)) if proxy else timeout
+        kwargs = {'timeout': effective_timeout, 'trust_env': False, 'follow_redirects': False}
+        if self.http_transport is not None:
+            kwargs['transport'] = self.http_transport
+        elif proxy:
+            kwargs['proxy'] = proxy
+        return httpx.AsyncClient(**kwargs)
+
+    async def session(self, account_id, *, proxy: str | None = None):
         credentials = await self.auth.credentials(account_id)
         provider = credentials['provider']
         bearer = credentials['access_token'] if provider in ('gateway', 'social_gateway', 'social') else credentials.get('id_token')
@@ -81,8 +98,7 @@ class Upstream:
         tenant = trusted_url(credentials['tenantUrl'])
         discovery = {}
         if provider in ('gateway', 'social_gateway'):
-            async with httpx.AsyncClient(transport=self.http_transport, timeout=15, trust_env=False,
-                                         follow_redirects=False) as client:
+            async with self._http_client(timeout=8 if proxy else 15, proxy=proxy) as client:
                 response = await client.get(tenant.rstrip('/')+'/v1/discovery',
                                             headers={'Authorization': 'Bearer '+bearer,
                                                      'x-amzn-qs-internal-trace-id': str(uuid.uuid4())})
@@ -111,22 +127,58 @@ class Upstream:
 
     async def stream(self, account: dict, messages: list[dict], *, agent_mode='smart', thinking_effort='off',
                      images=None):
+        pool = self.proxy_pool if (self.proxy_pool and self.proxy_pool.enabled) else None
+        failed_proxies: set[str] = set()
+        proxy_attempts = 0
+        max_proxy_attempts = 3
+        refreshed = False
         try:
-            for attempt in range(2):
+            while True:
+                lease = None
+                if pool is not None:
+                    if proxy_attempts < max_proxy_attempts:
+                        lease = await pool.select(account['id'], exclude=failed_proxies)
+                    elif not pool.allow_direct:
+                        raise ProxyUnavailable('代理池候选代理均不可用')
+                proxy = lease.url if lease else None
+                started = time.monotonic()
                 emitted = False
                 try:
-                    session = await self.session(account['id'])
+                    session = await self.session(account['id'], proxy=proxy)
                     async for text in self._stream(session, account['id'], messages, agent_mode=agent_mode,
-                                                   thinking_effort=thinking_effort, images=images):
+                                                   thinking_effort=thinking_effort, images=images, proxy=proxy):
+                        if not emitted and lease is not None:
+                            await pool.report_success(account['id'], lease.url,
+                                                      latency_ms=round((time.monotonic() - started) * 1000))
                         emitted = True
                         yield text
                     return
                 except (InvalidStatus, UpstreamError) as error:
                     status = error.response.status_code if isinstance(error, InvalidStatus) else error.status
-                    if status != 401 or attempt or emitted:
-                        raise
-                    self.auth._audit(account['id'], 'chat_refresh_retry', status=status)
-                    await self.auth.credentials(account['id'], force=True)
+                    if status == 401 and not refreshed and not emitted:
+                        refreshed = True
+                        self.auth._audit(account['id'], 'chat_refresh_retry', status=status)
+                        await self.auth.credentials(account['id'], force=True)
+                        continue
+                    if lease is not None and not emitted and status in (403, 502, 503):
+                        await pool.report_failure(account['id'], lease.url, reason=f'aws_http_{status}', cooldown=180)
+                        failed_proxies.add(lease.url)
+                        proxy_attempts += 1
+                        if proxy_attempts < max_proxy_attempts or pool.allow_direct:
+                            continue
+                    if lease is not None and not emitted and status == 429:
+                        await pool.report_failure(account['id'], lease.url, reason='aws_http_429', cooldown=180)
+                    raise
+                except (ProxyError, InvalidProxy, httpx.HTTPError, TimeoutError, WebSocketException, OSError) as error:
+                    if lease is not None and not emitted:
+                        await pool.report_failure(account['id'], lease.url, reason=type(error).__name__)
+                        failed_proxies.add(lease.url)
+                        proxy_attempts += 1
+                        if proxy_attempts < max_proxy_attempts or pool.allow_direct:
+                            continue
+                    raise
+        except ProxyUnavailable as error:
+            raise UpstreamError(503, str(error), 15) from None
         except AuthError as error:
             raise UpstreamError(error.status, str(error), 20) from None
         except (TimeoutError, httpx.TimeoutException):
@@ -142,14 +194,13 @@ class Upstream:
         except (NativeProtocolError, ValueError, KeyError, TypeError):
             raise UpstreamError(502, 'Quick 原生响应与已核对的客户端协议不一致') from None
 
-    async def upload_images(self, session, images, thread_id):
+    async def upload_images(self, session, images, thread_id, *, proxy: str | None = None):
         if session.transport != 'aidp':
             raise UpstreamError(400, '图片原生上传目前只核对了个人 AIDP 传输')
         base = 'https://' + session.host + '/integration/quick-work/'
         headers = {'Authorization':'Bearer '+session.bearer, 'x-amzn-qs-internal-trace-id':str(uuid.uuid4())}
         attachments = []
-        async with httpx.AsyncClient(transport=self.http_transport, timeout=60, trust_env=False,
-                                     follow_redirects=False) as client:
+        async with self._http_client(timeout=60, proxy=proxy) as client:
             async def checked(method, path, **kwargs):
                 response = await client.request(method, base+path, headers=headers, **kwargs)
                 if response.status_code != 200:
@@ -199,7 +250,8 @@ class Upstream:
                     'path':path,'attachmentId':aid,'contentSha256':hashlib.sha256(raw).hexdigest()})
         return attachments
 
-    async def _stream(self, session, account_id, messages, *, agent_mode='smart', thinking_effort='off', images=None):
+    async def _stream(self, session, account_id, messages, *, agent_mode='smart', thinking_effort='off',
+                      images=None, proxy: str | None = None):
         thread_id = str(uuid.uuid4())
         decoder, text = NativeMessageDecoder(session.transport), NativeTextEvents(thread_id)
         url, headers = session.connection()
@@ -207,8 +259,9 @@ class Upstream:
         prompt = messages[0]['content'] if len(messages) == 1 else '\n\n'.join(
             f"[{m['role']}]\n{m['content']}" for m in messages)
         emitted, refresh_at = False, time.monotonic()+900
-        async with self.connect(url, additional_headers=headers, proxy=None, max_size=16*1024*1024,
-                                open_timeout=15, close_timeout=5, ping_interval=20, ping_timeout=20) as socket:
+        open_timeout = 8 if proxy else 15
+        async with self.connect(url, additional_headers=headers, proxy=proxy, max_size=16*1024*1024,
+                                open_timeout=open_timeout, close_timeout=5, ping_interval=20, ping_timeout=20) as socket:
             async def send(message):
                 await socket.send(encode_message(session.transport, message))
             await send(build_session_connect(session.transport, outpost_id=session.outpost_id,
@@ -217,7 +270,7 @@ class Upstream:
             await send(build_session_create(thread_id))
             await send(build_conversation_connect(thread_id, outpost_id=session.outpost_id,
                                                    app_version=CLIENT_VERSION))
-            attachments = await self.upload_images(session, images, thread_id) if images else None
+            attachments = await self.upload_images(session, images, thread_id, proxy=proxy) if images else None
             await send(build_user_message(prompt, thread_id, agent_mode=agent_mode, thinking_effort=thinking_effort,
                                            attachments=attachments,
                                            outpost_id=session.outpost_id, app_version=CLIENT_VERSION))

@@ -78,6 +78,7 @@ function accountTable(accounts, summary = false) {
   return `<div class="table-wrap"><table><thead><tr><th>账号</th><th>状态</th><th>剩余额度</th><th>并发 / 权重</th><th>成功 / 失败</th><th>操作</th></tr></thead><tbody>${accounts.slice(0, summary ? 5 : 100).map(a => {
     const status = a.enabled ? a.state : 'disabled';
     let detail = a.aws_account_id || 'AWS Account';
+    if (a.proxy?.exit_ip) detail += ' · IP ' + a.proxy.exit_ip;
     const remaining = Math.max(0, Math.ceil(a.cooldown_until - Date.now()/1000));
     if (status === 'cooldown') detail += ' · ' + remaining + 's 后重试';
     const id = escapeHTML(a.id);

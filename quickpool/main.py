@@ -31,6 +31,7 @@ from .models import (
 from .native_auth import AuthError, NativeAuth
 from .native_upstream import Upstream, UpstreamError
 from .pool import Pool, PoolUnavailable
+from .proxy_pool import ProxyPool
 from .quota import Quotas
 from .store import Store
 from .transfer import TransferError, export_accounts, import_accounts
@@ -48,21 +49,26 @@ class ApiKeyCreate(BaseModel):
     name: str = Field(min_length=1, max_length=80)
 
 
-def create_app(data_dir: Path | None = None, transport=None, ws_connect=None):
+def create_app(data_dir: Path | None = None, transport=None, ws_connect=None, proxy_pool: ProxyPool | None = None):
     @asynccontextmanager
     async def lifespan(app):
         store = Store(data_dir or Path(os.getenv("QUICKPOOL_DATA_DIR", "data")))
-        auth = NativeAuth(store, port=int(os.getenv("QUICKPOOL_CALLBACK_PORT", "18080")), transport=transport)
-        app.state.store, app.state.auth = store, auth
+        proxies = proxy_pool if proxy_pool is not None else ProxyPool.from_env()
+        auth = NativeAuth(store, port=int(os.getenv("QUICKPOOL_CALLBACK_PORT", "18080")),
+                          transport=transport, proxy_pool=proxies)
+        app.state.store, app.state.auth, app.state.proxy_pool = store, auth, proxies
         app.state.pool = Pool(store)
-        app.state.upstream = Upstream(store, auth, connect=ws_connect, transport=transport)
-        app.state.quotas = Quotas(auth,transport)
+        app.state.upstream = Upstream(store, auth, connect=ws_connect, transport=transport, proxy_pool=proxies)
+        app.state.quotas = Quotas(auth, transport, proxy_pool=proxies)
         auth.start()
+        if proxies.enabled:
+            await proxies.refresh(force=True)
         print(f"QuickPool {__version__} | Admin key: {store.directory / 'admin.key'}", flush=True)
         try:
             yield
         finally:
             await auth.close()
+            await proxies.close()
             store.close()
 
     app = FastAPI(title="QuickPool · Amazon Quick Gateway", version=__version__, lifespan=lifespan,
@@ -125,8 +131,9 @@ def create_app(data_dir: Path | None = None, transport=None, ws_connect=None):
         for account in accounts:
             account["inflight"] = app.state.pool.inflight[account["id"]]
             account['quota'] = app.state.quotas.cached(account['id'])
+            account['proxy'] = app.state.proxy_pool.account_proxy_info(account['id'])
         return {"accounts": accounts, "stats": app.state.store.stats(), "version": __version__,
-                "auth_mode": "desktop-oauth"}
+                "auth_mode": "desktop-oauth", "proxy_pool": app.state.proxy_pool.status()}
 
     @app.get("/api/config", dependencies=[Depends(admin)])
     async def config():
@@ -195,6 +202,7 @@ def create_app(data_dir: Path | None = None, transport=None, ws_connect=None):
         if app.state.pool.inflight[account_id]:
             raise HTTPException(409, "账号仍有运行中的请求")
         app.state.auth.cancel(account_id)
+        app.state.proxy_pool.unbind_account(account_id)
         app.state.store.delete_account(account_id)
 
     @app.exception_handler(AuthError)
